@@ -6,5 +6,5 @@ const host = 'https://api.casalonga.com';
 
 export const config = {
   host: host,
-  url: `${host}/api/v1`
+  url: `${host}/api`
 };
