@@ -1,0 +1,203 @@
+name: GraalVM Native CI/CD
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ "main" ]
+    paths:
+      - 'backend/**'
+      - '.github/workflows/**'
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # Génère automatiquement un nom d'image unique basé sur le nom du dépôt GitHub
+  REGISTRY: ghcr.io
+  IMAGE_NAME: ${{ github.repository }}-backend
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: ./backend # À remplacer par '.' si le pom.xml est à la racine
+
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_DB: demo_test
+          POSTGRES_USER: test_user
+          POSTGRES_PASSWORD: test_password
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Java 21 and Maven cache
+        uses: actions/setup-java@v4
+        with:
+          java-version: '21'
+          distribution: 'temurin'
+          cache: 'maven'
+          cache-dependency-path: backend/pom.xml
+
+      - name: Run unit tests
+        env:
+          SPRING_DATASOURCE_URL: jdbc:postgresql://localhost:5432/demo_test
+          API_DB_USER: test_user
+          API_DB_PASSWORD: test_password
+          SPRING_DATASOURCE_USERNAME: test_user
+          SPRING_DATASOURCE_PASSWORD: test_password
+          SPRING_DATA_REDIS_HOST: localhost
+          SPRING_DATA_REDIS_PORT: 6379
+          JWT_SECRET: test-secret-key-at-least-32-characters-long-for-ci
+          APP_TOKEN_EXPIRATION_SECONDS: 3600
+        run: ./mvnw test -B
+
+  build-and-push:
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_DB: demo_test
+          POSTGRES_USER: test_user
+          POSTGRES_PASSWORD: test_password
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Lowercase image name
+        id: prep
+        run: |
+          IMAGE_LOWER=$(echo "${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}" | tr '[:upper:]' '[:lower:]')
+          echo "image_tag=$IMAGE_LOWER" >> "$GITHUB_OUTPUT"
+
+      - name: Build GraalVM native image
+        uses: docker/build-push-action@v6
+        with:
+          context: ./backend # Dossier contenant le Dockerfile et le pom.xml
+          file: ./backend/Dockerfile
+          load: true
+          push: false
+          tags: ${{ steps.prep.outputs.image_tag }}:smoke
+
+      - name: Smoke test native container startup
+        env:
+          SPRING_DATASOURCE_URL: jdbc:postgresql://localhost:5432/demo_test
+          API_DB_USER: test_user
+          API_DB_PASSWORD: test_password
+          SPRING_DATASOURCE_USERNAME: test_user
+          SPRING_DATASOURCE_PASSWORD: test_password
+          SPRING_DATA_REDIS_HOST: localhost
+          SPRING_DATA_REDIS_PORT: 6379
+          JWT_SECRET: test-secret-key-at-least-32-characters-long-for-ci
+          APP_TOKEN_EXPIRATION_SECONDS: 3600
+        run: |
+          docker run -d --name demo-smoke \
+            --network host \
+            -e SPRING_DATASOURCE_URL \
+            -e API_DB_USER \
+            -e API_DB_PASSWORD \
+            -e SPRING_DATASOURCE_USERNAME \
+            -e SPRING_DATASOURCE_PASSWORD \
+            -e SPRING_DATA_REDIS_HOST \
+            -e SPRING_DATA_REDIS_PORT \
+            -e JWT_SECRET \
+            -e APP_TOKEN_EXPIRATION_SECONDS \
+            ${{ steps.prep.outputs.image_tag }}:smoke
+
+          echo "Attente du démarrage de l'application native..."
+          sleep 10
+
+          if [ "$(docker inspect -f '{{.State.Running}}' demo-smoke 2>/dev/null)" = "true" ]; then
+            echo "Succès : le conteneur natif tourne sans erreur."
+            docker logs demo-smoke
+            docker rm -f demo-smoke
+            exit 0
+          else
+            echo "Échec : le conteneur natif s'est arrêté. Logs complets :"
+            docker logs demo-smoke || true
+            docker rm -f demo-smoke || true
+            exit 1
+          fi
+
+      - name: Login to GitHub Container Registry
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Tag and push tested native image
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: |
+          docker tag ${{ steps.prep.outputs.image_tag }}:smoke ${{ steps.prep.outputs.image_tag }}:latest
+          docker tag ${{ steps.prep.outputs.image_tag }}:smoke ${{ steps.prep.outputs.image_tag }}:${{ github.sha }}
+          docker push ${{ steps.prep.outputs.image_tag }}:latest
+          docker push ${{ steps.prep.outputs.image_tag }}:${{ github.sha }}
+
+  deploy-render:
+    needs: build-and-push
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Trigger Render Deploy Hook
+        env:
+          DEPLOY_HOOK: ${{ secrets.RENDER_DEPLOY_HOOK }}
+        run: |
+          case "$DEPLOY_HOOK" in
+            https://*)
+              curl --fail --silent --show-error --location -X POST "$DEPLOY_HOOK"
+              ;;
+            *)
+              echo "RENDER_DEPLOY_HOOK absent ou invalide, déploiement Render ignoré."
+              ;;
+          esac
