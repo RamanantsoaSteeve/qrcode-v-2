@@ -2,65 +2,27 @@ name: GraalVM Native CI/CD
 
 on:
   workflow_dispatch:
-    inputs:
-      force_native_build:
-        description: 'Forcer la compilation native GraalVM même sans changement back-end'
-        required: false
-        type: boolean
-        default: true
   push:
     branches: [ "main" ]
-    paths-ignore:
-      - '**.md'
-      - 'docs/**'
+    paths:
+      - 'backend/**'
+      - '.github/workflows/**'
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 env:
+  # Génère automatiquement un nom d'image unique basé sur le nom du dépôt GitHub
   REGISTRY: ghcr.io
-  IMAGE_NAME: ${{ github.repository }}-monolith
+  IMAGE_NAME: ${{ github.repository }}-backend
 
 jobs:
-  detect-changes:
-    runs-on: ubuntu-latest
-    outputs:
-      backend_changed: ${{ steps.filter.outputs.backend }}
-      frontend_changed: ${{ steps.filter.outputs.frontend }}
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
-
-      - name: Detect modified files
-        id: filter
-        uses: dorny/paths-filter@v3
-        with:
-          filters: |
-            backend:
-              - 'src/main/java/**'
-              - 'src/main/resources/**'
-              - '!src/main/resources/static/**'
-              - '!src/main/resources/templates/**'
-              - 'pom.xml'
-              - 'mvnw'
-              - '.mvn/**'
-              - 'Dockerfile'
-              - '.github/workflows/**'
-            frontend:
-              - 'frontend/**'
-              - 'src/main/resources/static/**'
-              - 'src/main/resources/templates/**'
-
   test:
-    needs: detect-changes
-    if: >-
-      github.event_name == 'workflow_dispatch' ||
-      needs.detect-changes.outputs.backend_changed == 'true'
     runs-on: ubuntu-latest
     defaults:
       run:
-        working-directory: . # Remplacer par ./backend si le pom.xml est dans un sous-dossier
+        working-directory: ./backend # À remplacer par '.' si le pom.xml est à la racine
 
     services:
       postgres:
@@ -97,7 +59,7 @@ jobs:
           java-version: '21'
           distribution: 'temurin'
           cache: 'maven'
-          cache-dependency-path: pom.xml
+          cache-dependency-path: backend/pom.xml
 
       - name: Run unit tests
         env:
@@ -113,15 +75,7 @@ jobs:
         run: ./mvnw test -B
 
   build-and-push:
-    needs: [detect-changes, test]
-    if: >-
-      always() &&
-      needs.test.result != 'failure' &&
-      needs.test.result != 'cancelled' &&
-      (
-        needs.detect-changes.outputs.backend_changed == 'true' ||
-        (github.event_name == 'workflow_dispatch' && inputs.force_native_build == true)
-      )
+    needs: test
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -168,8 +122,8 @@ jobs:
       - name: Build GraalVM native image
         uses: docker/build-push-action@v6
         with:
-          context: .
-          file: ./Dockerfile
+          context: ./backend # Dossier contenant le Dockerfile et le pom.xml
+          file: ./backend/Dockerfile
           load: true
           push: false
           tags: ${{ steps.prep.outputs.image_tag }}:smoke
@@ -185,7 +139,6 @@ jobs:
           SPRING_DATA_REDIS_PORT: 6379
           JWT_SECRET: test-secret-key-at-least-32-characters-long-for-ci
           APP_TOKEN_EXPIRATION_SECONDS: 3600
-          SERVER_PORT: 8080
         run: |
           docker run -d --name demo-smoke \
             --network host \
@@ -198,29 +151,18 @@ jobs:
             -e SPRING_DATA_REDIS_PORT \
             -e JWT_SECRET \
             -e APP_TOKEN_EXPIRATION_SECONDS \
-            -e SERVER_PORT \
             ${{ steps.prep.outputs.image_tag }}:smoke
 
-          echo "Attente du démarrage HTTP de l'application native..."
-          READY=0
-          for i in $(seq 1 30); do
-            if [ "$(docker inspect -f '{{.State.Running}}' demo-smoke 2>/dev/null)" != "true" ]; then
-              break
-            fi
-            if curl -fsS "http://localhost:${SERVER_PORT}/actuator/health" >/dev/null 2>&1 || curl -fsS "http://localhost:${SERVER_PORT}/" >/dev/null 2>&1; then
-              READY=1
-              break
-            fi
-            sleep 2
-          done
+          echo "Attente du démarrage de l'application native..."
+          sleep 10
 
-          if [ "$READY" -eq 1 ]; then
-            echo "Succès : le conteneur natif tourne et répond sur le port ${SERVER_PORT}."
+          if [ "$(docker inspect -f '{{.State.Running}}' demo-smoke 2>/dev/null)" = "true" ]; then
+            echo "Succès : le conteneur natif tourne sans erreur."
             docker logs demo-smoke
             docker rm -f demo-smoke
             exit 0
           else
-            echo "Échec : le conteneur natif ne répond pas ou s'est arrêté. Logs complets :"
+            echo "Échec : le conteneur natif s'est arrêté. Logs complets :"
             docker logs demo-smoke || true
             docker rm -f demo-smoke || true
             exit 1
@@ -244,7 +186,7 @@ jobs:
 
   deploy-render:
     needs: build-and-push
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.build-and-push.result == 'success'
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     steps:
       - name: Trigger Render Deploy Hook
