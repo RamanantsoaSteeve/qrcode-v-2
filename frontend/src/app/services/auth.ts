@@ -3,7 +3,7 @@ import { inject, Injectable, signal } from '@angular/core';
 import { Router } from '@angular/router';
 import { Observable } from 'rxjs';
 import { AuthResponse, AuthResponseLogin, AuthResponseLoginFireBase, AuthResponsePassword, AuthResponseRegister, AuthResponseToken, ResponseToken } from '../models/response';
-import { config } from '../../environments/environment';
+import { config } from '../../environments/environment.production';
 
 @Injectable({
   providedIn: 'root',

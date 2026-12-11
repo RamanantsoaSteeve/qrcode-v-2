@@ -2,7 +2,7 @@ export const environment = {
   production: true
 };
 
-const host = 'https://api.casalonga.com';
+const host = 'https://qrcode-v-2.onrender.com';
 
 export const config = {
   host: host,

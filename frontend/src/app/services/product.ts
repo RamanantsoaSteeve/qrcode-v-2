@@ -2,7 +2,7 @@ import { HttpClient } from '@angular/common/http';
 import { inject, Injectable, signal } from '@angular/core';
 import { Observable } from 'rxjs';
 import { ProductResponse, ProductState, qrcodeResponse, qrcodeResponseWithId } from '../models/product';
-import { config } from '../../environments/environment';
+import { config } from '../../environments/environment.production';
 import { AuthResponsePassword } from '../models/response';
 
 @Injectable({ providedIn: 'root' })
